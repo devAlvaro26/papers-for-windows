@@ -20,11 +20,10 @@ impl imp::PpsDocumentView {
         let mut ok_to_print = true;
         let mut ok_to_copy = true;
 
-        let info = document.info();
         let override_restrictions = self.settings.boolean(GS_OVERRIDE_RESTRICTIONS);
 
-        if let Some(permissions) = info.and_then(|info| info.permissions())
-            && !override_restrictions
+        if !override_restrictions
+            && let Some(permissions) = document.info().and_then(|info| info.permissions())
         {
             ok_to_print = permissions.contains(DocumentPermissions::OK_TO_PRINT);
             ok_to_copy = permissions.contains(DocumentPermissions::OK_TO_COPY);
@@ -644,6 +643,8 @@ impl imp::PpsDocumentView {
         {
             glib::g_warning!("", "Out of scope point");
         }
+
+        self.ensure_signature_previews_initialized();
 
         self.view_popup
             .set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));

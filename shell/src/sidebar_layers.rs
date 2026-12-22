@@ -16,6 +16,8 @@ mod imp {
         pub(super) selection_model: TemplateChild<gtk::NoSelection>,
         pub(super) sig_handlers: RefCell<HashMap<Layer, SignalHandlerId>>,
         pub(super) groups: RefCell<HashMap<usize, Vec<Layer>>>,
+        pub(super) layers_job: RefCell<Option<JobLayers>>,
+        pub(super) layers_timeout_id: RefCell<Option<glib::SourceId>>,
     }
 
     #[glib::object_subclass]
@@ -46,6 +48,8 @@ mod imp {
                     #[weak(rename_to = obj)]
                     self,
                     move |model| {
+                        obj.clear_layers_job();
+
                         let Some(document) = model.document().filter(|d| obj.support_document(d))
                         else {
                             return;
@@ -53,35 +57,59 @@ mod imp {
 
                         let job = JobLayers::new(&document);
 
-                        job.connect_finished(move |job| {
-                            let model = job.model().unwrap();
+                        job.connect_finished(glib::clone!(
+                            #[weak]
+                            obj,
+                            move |job| {
+                                let model = job.model().unwrap();
 
-                            for o in &model {
-                                let layer = o.ok().and_downcast::<Layer>().unwrap();
-                                let rb_group = layer.rb_group() as usize;
+                                for o in &model {
+                                    let layer = o.ok().and_downcast::<Layer>().unwrap();
+                                    let rb_group = layer.rb_group() as usize;
 
-                                if rb_group > 0 {
-                                    let mut groups = obj.groups.borrow_mut();
+                                    if rb_group > 0 {
+                                        let mut groups = obj.groups.borrow_mut();
 
-                                    if let Some(v) = groups.get_mut(&rb_group) {
-                                        v.push(layer);
-                                    } else {
-                                        groups.insert(rb_group, vec![layer]);
+                                        if let Some(v) = groups.get_mut(&rb_group) {
+                                            v.push(layer);
+                                        } else {
+                                            groups.insert(rb_group, vec![layer]);
+                                        }
                                     }
                                 }
+
+                                let tree_model = gtk::TreeListModel::new(model, false, false, |l| {
+                                    l.downcast_ref::<Layer>().unwrap().children()
+                                });
+
+                                obj.selection_model.set_model(Some(&tree_model));
+                                obj.layers_job.take();
                             }
+                        ));
 
-                            let tree_model = gtk::TreeListModel::new(model, false, false, |l| {
-                                l.downcast_ref::<Layer>().unwrap().children()
-                            });
+                        obj.layers_job.replace(Some(job));
 
-                            obj.selection_model.set_model(Some(&tree_model));
-                        });
-
-                        job.scheduler_push_job(JobPriority::PriorityNone);
+                        let id = glib::timeout_add_local_once(
+                            std::time::Duration::from_millis(50),
+                            glib::clone!(
+                                #[weak]
+                                obj,
+                                move || {
+                                    obj.layers_timeout_id.take();
+                                    if let Some(job) = obj.layers_job.borrow().as_ref() {
+                                        job.scheduler_push_job(JobPriority::PriorityNone);
+                                    }
+                                }
+                            ),
+                        );
+                        obj.layers_timeout_id.replace(Some(id));
                     }
                 ));
             }
+        }
+
+        fn dispose(&self) {
+            self.clear_layers_job();
         }
     }
 
@@ -100,6 +128,17 @@ mod imp {
 
     #[gtk::template_callbacks]
     impl PpsSidebarLayers {
+        fn clear_layers_job(&self) {
+            if let Some(source) = self.layers_timeout_id.take() {
+                source.remove();
+            }
+            if let Some(job) = self.layers_job.take()
+                && !job.is_finished()
+            {
+                job.cancel();
+            }
+        }
+
         #[template_callback]
         fn list_view_factory_setup(
             &self,

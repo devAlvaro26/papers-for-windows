@@ -81,6 +81,7 @@ typedef struct
 {
 	PpsDocumentModel *model;
 	PpsJobAnnots *job;
+	guint load_timeout_id;
 	PpsUndoContext *undo_context;
 
 	GListStore *annots_model;
@@ -120,6 +121,8 @@ pps_annotations_context_clear_job (PpsAnnotationsContext *self)
 {
 	PpsAnnotationsContextPrivate *priv = GET_PRIVATE (self);
 
+	g_clear_handle_id (&priv->load_timeout_id, g_source_remove);
+
 	if (!priv->job)
 		return;
 
@@ -157,6 +160,20 @@ annotations_job_finished_cb (PpsJobAnnots *job,
 	g_signal_emit (self, signals[SIGNAL_ANNOTS_LOADED], 0);
 }
 
+static gboolean
+push_annots_job_cb (gpointer user_data)
+{
+	PpsAnnotationsContext *self = PPS_ANNOTATIONS_CONTEXT (user_data);
+	PpsAnnotationsContextPrivate *priv = GET_PRIVATE (self);
+
+	priv->load_timeout_id = 0;
+
+	if (priv->job)
+		pps_job_scheduler_push_job (PPS_JOB (priv->job), PPS_JOB_PRIORITY_NONE);
+
+	return G_SOURCE_REMOVE;
+}
+
 static void
 pps_annotations_context_setup_document (PpsAnnotationsContext *self,
                                         PpsDocument *document)
@@ -165,10 +182,10 @@ pps_annotations_context_setup_document (PpsAnnotationsContext *self,
 
 	g_list_store_remove_all (priv->annots_model);
 
+	pps_annotations_context_clear_job (self);
+
 	if (!PPS_IS_DOCUMENT_ANNOTATIONS (document))
 		return;
-
-	pps_annotations_context_clear_job (self);
 
 	priv->job = PPS_JOB_ANNOTS (pps_job_annots_new (document));
 	g_signal_connect (priv->job, "finished",
@@ -178,7 +195,13 @@ pps_annotations_context_setup_document (PpsAnnotationsContext *self,
 	                          G_CALLBACK (pps_annotations_context_clear_job),
 	                          self);
 
-	pps_job_scheduler_push_job (PPS_JOB (priv->job), PPS_JOB_PRIORITY_NONE);
+	/* Defer pushing the full-document annotation scan briefly so GTK layout
+	 * can queue urgent visible-page rendering first on the single worker thread. */
+	priv->load_timeout_id = g_timeout_add_full (G_PRIORITY_LOW,
+	                                            50,
+	                                            push_annots_job_cb,
+	                                            self,
+	                                            NULL);
 }
 
 static void

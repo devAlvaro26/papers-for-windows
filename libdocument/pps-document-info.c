@@ -58,16 +58,17 @@ pps_document_info_copy (const PpsDocumentInfo *info)
 	copy->producer = g_strdup (info->producer);
 	copy->linearized = g_strdup (info->linearized);
 
-	copy->creation_datetime = g_date_time_ref (info->creation_datetime);
-	copy->modified_datetime = g_date_time_ref (info->modified_datetime);
+	copy->creation_datetime = info->creation_datetime ? g_date_time_ref (info->creation_datetime) : NULL;
+	copy->modified_datetime = info->modified_datetime ? g_date_time_ref (info->modified_datetime) : NULL;
 
 	copy->layout = info->layout;
 	copy->mode = info->mode;
 	copy->ui_hints = info->ui_hints;
 	copy->permissions = info->permissions;
 	copy->n_pages = info->n_pages;
-	copy->page_sizes = g_memdup2 (info->page_sizes, sizeof (PpsDocumentPageSize) * info->n_pages);
+	copy->page_sizes = (info->page_sizes && info->n_pages > 0) ? g_memdup2 (info->page_sizes, sizeof (PpsDocumentPageSize) * info->n_pages) : NULL;
 	copy->license = pps_document_license_copy (info->license);
+	copy->contains_js = info->contains_js;
 
 	copy->fields_mask = info->fields_mask;
 

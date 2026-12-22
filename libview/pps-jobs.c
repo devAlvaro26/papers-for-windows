@@ -26,6 +26,7 @@
 #include "pps-document-text.h"
 #include "pps-file-exporter.h"
 #include "pps-file-helpers.h"
+#include "pps-job-scheduler.h"
 #include "pps-jobs.h"
 #include "pps-outlines.h"
 
@@ -238,6 +239,8 @@ pps_job_attachments_new (PpsDocument *document)
 /* PpsJobAnnots */
 typedef struct _PpsJobAnnotsPrivate {
 	GList *annots;
+	GList *annots_tail;
+	gint current_page;
 } PpsJobAnnotsPrivate;
 
 G_DEFINE_TYPE_WITH_PRIVATE (PpsJobAnnots, pps_job_annots, PPS_TYPE_JOB)
@@ -254,6 +257,7 @@ pps_job_annots_dispose (GObject *object)
 {
 	PpsJobAnnotsPrivate *priv = JOB_ANNOTS_GET_PRIVATE (PPS_JOB_ANNOTS (object));
 
+	priv->annots_tail = NULL;
 	g_list_free_full (g_steal_pointer (&priv->annots), g_object_unref);
 
 	G_OBJECT_CLASS (pps_job_annots_parent_class)->dispose (object);
@@ -263,22 +267,49 @@ static void
 pps_job_annots_run (PpsJob *job)
 {
 	PpsJobAnnotsPrivate *priv = JOB_ANNOTS_GET_PRIVATE (PPS_JOB_ANNOTS (job));
+	PpsDocument *document = pps_job_get_document (job);
+	GCancellable *cancellable = pps_job_get_cancellable (job);
+	gint n_pages = pps_document_get_n_pages (document);
+	gint processed = 0;
 
-	g_debug ("running annots job");
+	g_debug ("running annots job (from page %d/%d)", priv->current_page, n_pages);
 
-	for (gint i = 0; i < pps_document_get_n_pages (pps_job_get_document (job)); i++) {
+	for (gint i = priv->current_page; i < n_pages; i++) {
 		GList *annots;
 		PpsPage *page;
 
-		page = pps_document_get_page (pps_job_get_document (job), i);
-		annots = pps_document_annotations_get_annotations (PPS_DOCUMENT_ANNOTATIONS (pps_job_get_document (job)),
+		if (g_cancellable_is_cancelled (cancellable))
+			return;
+
+		/* Cooperatively yield the single worker thread when urgent/high
+		 * rendering jobs are waiting, preventing large documents from
+		 * stalling initial page display or scrolling. */
+		if (processed > 0 && (processed & 15) == 0 &&
+		    _pps_job_scheduler_has_higher_priority_job (PPS_JOB_PRIORITY_LOW)) {
+			priv->current_page = i;
+			pps_job_scheduler_push_job (job, PPS_JOB_PRIORITY_NONE);
+			return;
+		}
+
+		page = pps_document_get_page (document, i);
+		annots = pps_document_annotations_get_annotations (PPS_DOCUMENT_ANNOTATIONS (document),
 		                                                   page);
 		g_object_unref (page);
 
-		if (annots)
-			priv->annots = g_list_concat (priv->annots, annots);
+		if (annots) {
+			if (priv->annots_tail) {
+				priv->annots_tail->next = annots;
+				annots->prev = priv->annots_tail;
+			} else {
+				priv->annots = annots;
+			}
+			priv->annots_tail = g_list_last (annots);
+		}
+
+		processed++;
 	}
 
+	priv->current_page = n_pages;
 	pps_job_succeeded (job);
 }
 

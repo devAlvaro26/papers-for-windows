@@ -329,6 +329,10 @@ pps_metadata_has_key (PpsMetadata *metadata,
 gboolean
 pps_metadata_is_file_supported (GFile *file)
 {
+#ifdef G_OS_WIN32
+	/* GVFS metadata::* attributes are not supported on Windows */
+	return FALSE;
+#else
 	GFileAttributeInfoList *namespaces;
 	gint i;
 	gboolean retval = FALSE;
@@ -347,4 +351,5 @@ pps_metadata_is_file_supported (GFile *file)
 	g_file_attribute_info_list_unref (namespaces);
 
 	return retval;
+#endif
 }

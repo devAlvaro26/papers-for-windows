@@ -17,4 +17,6 @@ gboolean pps_xmp_parse (const char *metadata,
                         gsize size,
                         PpsDocumentInfo *info);
 
+void _pps_xmp_shutdown (void);
+
 G_END_DECLS

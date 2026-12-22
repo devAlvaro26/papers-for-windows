@@ -16,6 +16,28 @@ use papers_view::SizingMode;
 use crate::application::spawn;
 use crate::config::PROFILE;
 
+pub(crate) fn is_gvfs_remote_scheme(scheme: &str) -> bool {
+    // List of GVFS backends that should be copied locally:
+    // - Network: smb, ftp, sftp, dav/davs, nfs
+    // - Cloud: google-drive, onedrive
+    // - Mobile: afc (ios), mtp (android)
+    // - Other: afp (Apple Filing Protocol)
+    matches!(
+        scheme,
+        "afc"
+            | "afp"
+            | "dav"
+            | "davs"
+            | "ftp"
+            | "google-drive"
+            | "mtp"
+            | "nfs"
+            | "onedrive"
+            | "sftp"
+            | "smb"
+    )
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub enum WindowRunMode {
     #[default]
@@ -115,8 +137,9 @@ mod imp {
             self.setup_actions();
             self.setup_window_size();
 
-            self.obj()
-                .change_action_state("night-mode", &self.settings.boolean("night-mode").into());
+            if self.settings.boolean("night-mode") {
+                self.obj().change_action_state("night-mode", &true.into());
+            }
         }
 
         fn dispose(&self) {
@@ -563,7 +586,7 @@ mod imp {
                     .borrow()
                     .as_ref()
                     .unwrap()
-                    .scheduler_push_job(JobPriority::PriorityNone);
+                    .scheduler_push_job(JobPriority::PriorityUrgent);
 
                 if let Ok(info) = source
                     .query_info_future(
@@ -665,6 +688,17 @@ mod imp {
         }
 
         fn set_filenames(&self, file: &gio::File) {
+            #[cfg(target_os = "windows")]
+            if file.is_native()
+                && let Some(basename) = file.basename()
+            {
+                let name = basename.display().to_string();
+                self.document_view.set_filenames(&name, &name);
+                self.display_name.replace(name.clone());
+                self.edit_name.replace(name);
+                return;
+            }
+
             let attributes = [
                 gio::FILE_ATTRIBUTE_STANDARD_DISPLAY_NAME.as_str(),
                 gio::FILE_ATTRIBUTE_STANDARD_EDIT_NAME.as_str(),
@@ -777,7 +811,7 @@ mod imp {
                 }
             ));
 
-            job.scheduler_push_job(JobPriority::PriorityNone);
+            job.scheduler_push_job(JobPriority::PriorityUrgent);
             self.reload_job.replace(Some(job));
             self.reload_job_handler.replace(Some(id));
         }
@@ -851,58 +885,67 @@ mod imp {
         }
 
         fn setup_window_size(&self) {
-            // HACK: Mutte seems send a configure event of the original size
-            // if we set the window size immediately after the dialog is closed
             let window = self.obj().clone();
 
-            glib::timeout_add_local_once(
-                std::time::Duration::from_millis(100),
-                glib::clone!(
-                    #[weak(rename_to = obj)]
-                    self,
-                    move || {
-                        obj.default_settings.delay();
-                        obj.restore_window_state();
-                        obj.default_settings
-                            .bind("window-width", &window, "default-width")
-                            .build();
-                        obj.default_settings
-                            .bind("window-height", &window, "default-height")
-                            .build();
-                        obj.default_settings
-                            .bind("window-maximized", &window, "maximized")
-                            .build();
-                        // When the window is resized, the sidebar may incorrectly grab the focus
-                        glib::timeout_add_local_once(
-                            std::time::Duration::from_millis(100),
-                            glib::clone!(
-                                #[weak(rename_to = obj)]
-                                obj,
-                                move || {
-                                    if obj.mode.get() != WindowRunMode::Presentation {
-                                        obj.document_view.focus_view()
+            #[cfg(target_os = "windows")]
+            {
+                // Restore window geometry immediately on Windows before present()
+                // to avoid the 100ms delay, resize jump, and double page render.
+                self.default_settings.delay();
+                self.restore_window_state();
+                self.default_settings
+                    .bind("window-width", &window, "default-width")
+                    .build();
+                self.default_settings
+                    .bind("window-height", &window, "default-height")
+                    .build();
+                self.default_settings
+                    .bind("window-maximized", &window, "maximized")
+                    .build();
+            }
+
+            #[cfg(not(target_os = "windows"))]
+            {
+                // HACK: Mutte seems send a configure event of the original size
+                // if we set the window size immediately after the dialog is closed
+                glib::timeout_add_local_once(
+                    std::time::Duration::from_millis(100),
+                    glib::clone!(
+                        #[weak(rename_to = obj)]
+                        self,
+                        move || {
+                            obj.default_settings.delay();
+                            obj.restore_window_state();
+                            obj.default_settings
+                                .bind("window-width", &window, "default-width")
+                                .build();
+                            obj.default_settings
+                                .bind("window-height", &window, "default-height")
+                                .build();
+                            obj.default_settings
+                                .bind("window-maximized", &window, "maximized")
+                                .build();
+                            // When the window is resized, the sidebar may incorrectly grab the focus
+                            glib::timeout_add_local_once(
+                                std::time::Duration::from_millis(100),
+                                glib::clone!(
+                                    #[weak(rename_to = obj)]
+                                    obj,
+                                    move || {
+                                        if obj.mode.get() != WindowRunMode::Presentation {
+                                            obj.document_view.focus_view()
+                                        }
                                     }
-                                }
-                            ),
-                        );
-                    }
-                ),
-            );
+                                ),
+                            );
+                        }
+                    ),
+                );
+            }
         }
 
-        pub(super) fn open(
-            &self,
-            file: &impl IsA<gio::File>,
-            dest: Option<&papers_document::LinkDest>,
-            mode: Option<WindowRunMode>,
-        ) {
-            self.clear_load_job();
-            self.clear_local_uri();
-
-            self.dest.replace(dest.cloned());
-
-            // Create a monitor for the document
-            let monitor = PpsFileMonitor::new(&file.uri());
+        fn setup_file_monitor(&self, uri: &str) {
+            let monitor = PpsFileMonitor::new(uri);
             monitor.connect_closure(
                 "changed",
                 false,
@@ -917,6 +960,29 @@ mod imp {
                 ),
             );
             self.monitor.replace(Some(monitor));
+        }
+
+        pub(super) fn open(
+            &self,
+            file: &impl IsA<gio::File>,
+            dest: Option<&papers_document::LinkDest>,
+            mode: Option<WindowRunMode>,
+        ) {
+            self.open_with_job(file, dest, mode, None);
+        }
+
+        pub(super) fn open_with_job(
+            &self,
+            file: &impl IsA<gio::File>,
+            dest: Option<&papers_document::LinkDest>,
+            mode: Option<WindowRunMode>,
+            prestarted_job: Option<papers_view::JobLoad>,
+        ) {
+            self.clear_load_job();
+            self.clear_local_uri();
+            self.monitor.replace(None);
+
+            self.dest.replace(dest.cloned());
 
             // Try to use FUSE-backed files if possible to avoid downloading
             let path = file
@@ -931,8 +997,12 @@ mod imp {
             self.set_filenames(file.as_ref());
             self.init_metadata_with_default_values(file.as_ref());
 
-            let load_job = papers_view::JobLoad::new();
-            load_job.set_uri(uri);
+            let already_started = prestarted_job.is_some();
+            let load_job = prestarted_job.unwrap_or_else(|| {
+                let job = papers_view::JobLoad::new();
+                job.set_uri(uri);
+                job
+            });
 
             let dest = dest.cloned();
 
@@ -985,7 +1055,19 @@ mod imp {
                                 _ => obj.set_mode(pending_mode),
                             };
 
-                            gtk::RecentManager::default().add_item(&uri);
+                            // Defer file monitoring and recent-files XML update until after
+                            // the initial document frame is scheduled.
+                            let deferred_uri = uri.clone();
+                            glib::idle_add_local_once(glib::clone!(
+                                #[weak]
+                                obj,
+                                move || {
+                                    if obj.obj().uri().as_deref() == Some(deferred_uri.as_str()) {
+                                        obj.setup_file_monitor(&deferred_uri);
+                                    }
+                                    gtk::RecentManager::default().add_item(&deferred_uri);
+                                }
+                            ));
 
                             #[cfg(feature = "with-keyring")]
                             if let Some(password) = job.password() {
@@ -1019,7 +1101,7 @@ mod imp {
                                                 } else {
                                                     job.set_password(Some(&password));
                                                     job.scheduler_push_job(
-                                                        JobPriority::PriorityNone,
+                                                        JobPriority::PriorityUrgent,
                                                     );
                                                     return;
                                                 }
@@ -1059,39 +1141,33 @@ mod imp {
 
             self.file.replace(Some(file.clone().into()));
 
+            if already_started {
+                self.loader_view.set_fraction(-1_f64);
+                self.set_mode(WindowRunMode::LoaderView);
+                return;
+            }
+
+            let is_gvfs = file
+                .uri_scheme()
+                .map(|scheme| crate::window::is_gvfs_remote_scheme(scheme.as_str()))
+                .unwrap_or(false);
+
+            // On Windows, native local paths are directly seekable without FUSE/GVFS
+            // indirection; push the load job immediately with urgent priority.
+            #[cfg(target_os = "windows")]
+            if path.is_some() && !is_gvfs {
+                self.loader_view.set_fraction(-1_f64);
+                self.set_mode(WindowRunMode::LoaderView);
+                load_job.scheduler_push_job(papers_view::JobPriority::PriorityUrgent);
+                return;
+            }
+
             let file = file.clone();
 
             glib::spawn_future_local(glib::clone!(
                 #[weak(rename_to = obj)]
                 self,
                 async move {
-                    // Check if the file comes from a remote GVFS backend (like Google Drive, SMB, SFTP, etc.)
-                    // These usually need to be copied locally to avoid access or seek issues.
-                    let is_gvfs = file
-                        .uri_scheme()
-                        .map(|scheme| {
-                            // List of GVFS backends that should be copied locally:
-                            // - Network: smb, ftp, sftp, dav/davs, nfs
-                            // - Cloud: google-drive, onedrive
-                            // - Mobile: afc (ios), mtp (android)
-                            // - Other: afp (Apple Filing Protocol)
-                            matches!(
-                                scheme.as_str(),
-                                "afc"
-                                    | "afp"
-                                    | "dav"
-                                    | "davs"
-                                    | "ftp"
-                                    | "google-drive"
-                                    | "mtp"
-                                    | "nfs"
-                                    | "onedrive"
-                                    | "sftp"
-                                    | "smb"
-                            )
-                        })
-                        .unwrap_or(false);
-
                     // If the file doesn't have a normal local path or if it's remote file,
                     // then copy it locally before opening to avoid permission or access problems.
                     if path.is_none() || is_gvfs {
@@ -1121,7 +1197,8 @@ mod imp {
                                 // If stream is properly seekable, load directly
                                 obj.loader_view.set_fraction(-1_f64);
                                 obj.set_mode(WindowRunMode::LoaderView);
-                                load_job.scheduler_push_job(papers_view::JobPriority::PriorityNone);
+                                load_job
+                                    .scheduler_push_job(papers_view::JobPriority::PriorityUrgent);
                             }
                             Err(_) => {
                                 // If it failed to open stream, try copying to local
@@ -1266,7 +1343,7 @@ mod imp {
             if let Some(load_job) = self.load_job() {
                 load_job.set_password(Some(password));
                 load_job.set_password_save(flags);
-                load_job.scheduler_push_job(JobPriority::PriorityNone);
+                load_job.scheduler_push_job(JobPriority::PriorityUrgent);
             }
         }
 
@@ -1389,6 +1466,16 @@ impl PpsWindow {
         mode: Option<WindowRunMode>,
     ) {
         self.imp().open(file, dest, mode)
+    }
+
+    pub fn open_with_job(
+        &self,
+        file: &gio::File,
+        dest: Option<&papers_document::LinkDest>,
+        mode: Option<WindowRunMode>,
+        prestarted_job: Option<papers_view::JobLoad>,
+    ) {
+        self.imp().open_with_job(file, dest, mode, prestarted_job)
     }
 
     pub fn document(&self) -> Option<papers_document::Document> {

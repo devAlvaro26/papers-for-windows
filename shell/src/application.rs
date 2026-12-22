@@ -1,7 +1,9 @@
 use crate::deps::*;
 
 use papers_document::{LinkDest, LinkDestType};
-use papers_view::Job;
+use papers_view::{Job, JobLoad};
+#[cfg(target_os = "windows")]
+use papers_view::JobPriority;
 
 use git_version::git_version;
 use std::env;
@@ -191,11 +193,38 @@ mod imp {
                 return;
             }
 
+            // On Windows, pre-start loading local files BEFORE constructing PpsWindow
+            // so backend DLL loading and PDF parsing run in parallel with GTK window creation.
+            #[cfg(target_os = "windows")]
+            let prestarted_job = if window.is_none() {
+                let is_gvfs = file
+                    .uri_scheme()
+                    .map(|scheme| crate::window::is_gvfs_remote_scheme(scheme.as_str()))
+                    .unwrap_or(false);
+                if !is_gvfs {
+                    file.path()
+                        .and_then(|p| glib::filename_to_uri(p, None).ok())
+                        .map(|local_uri| {
+                            let job = JobLoad::new();
+                            job.set_uri(local_uri.as_str());
+                            job.scheduler_push_job(JobPriority::PriorityUrgent);
+                            job
+                        })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            #[cfg(not(target_os = "windows"))]
+            let prestarted_job: Option<JobLoad> = None;
+
             let window = window.unwrap_or_default();
 
             // We need to load uri before showing the window, so
             // we can restore window size without flickering
-            window.open(file, dest, mode);
+            window.open_with_job(file, dest, mode, prestarted_job);
             window.present();
         }
 
@@ -481,6 +510,69 @@ impl PpsApplication {
     }
 }
 
+#[cfg(target_os = "windows")]
+pub fn spawn(file: Option<&gio::File>, dest: Option<&LinkDest>, mode: Option<WindowRunMode>) {
+    let Ok(path) = env::current_exe() else {
+        glib::g_critical!("", "Failed to find current executable");
+        return;
+    };
+
+    let mut command = std::process::Command::new(path);
+
+    if let Some(dest) = dest {
+        match dest.dest_type() {
+            LinkDestType::PageLabel => {
+                command.arg(format!(
+                    "--page-label={}",
+                    dest.page_label().unwrap_or_default()
+                ));
+            }
+            LinkDestType::Page
+            | LinkDestType::Xyz
+            | LinkDestType::Fit
+            | LinkDestType::Fith
+            | LinkDestType::Fitv
+            | LinkDestType::Fitr => {
+                command.arg(format!("--page-index={}", dest.page() + 1));
+            }
+            LinkDestType::Named => {
+                command.arg(format!(
+                    "--named-dest={}",
+                    dest.named_dest().unwrap_or_default()
+                ));
+            }
+            _ => (),
+        }
+    }
+
+    match mode {
+        Some(WindowRunMode::Fullscreen) => {
+            command.arg("-f");
+        }
+        Some(WindowRunMode::Presentation) => {
+            command.arg("-s");
+        }
+        _ => (),
+    }
+
+    if let Some(file) = file {
+        if let Some(local_path) = file.path() {
+            command.arg(local_path);
+        } else {
+            command.arg(file.uri().as_str());
+        }
+    }
+
+    if let Err(e) = command.spawn() {
+        glib::g_printerr!(
+            "Error launching papers {}: {}\n",
+            file.map(|f| f.uri().to_string()).unwrap_or_default(),
+            e
+        );
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
 pub fn spawn(file: Option<&gio::File>, dest: Option<&LinkDest>, mode: Option<WindowRunMode>) {
     let mut cmd = String::new();
     let uri = file.map(|f| f.uri().to_string());

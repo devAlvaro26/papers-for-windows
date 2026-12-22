@@ -40,6 +40,7 @@ typedef struct
 {
 	PpsDocumentModel *document_model;
 	PpsJobAttachments *job;
+	guint load_timeout_id;
 	GListStore *attachment_model;
 } PpsAttachmentContextPrivate;
 
@@ -63,6 +64,8 @@ static void
 pps_attachment_context_clear_job (PpsAttachmentContext *context)
 {
 	PpsAttachmentContextPrivate *priv = GET_PRIVATE (context);
+
+	g_clear_handle_id (&priv->load_timeout_id, g_source_remove);
 
 	if (!priv->job)
 		return;
@@ -95,6 +98,20 @@ attachments_job_finished_cb (PpsJobAttachments *job,
 	pps_attachment_context_clear_job (context);
 }
 
+static gboolean
+push_attachments_job_cb (gpointer user_data)
+{
+	PpsAttachmentContext *context = PPS_ATTACHMENT_CONTEXT (user_data);
+	PpsAttachmentContextPrivate *priv = GET_PRIVATE (context);
+
+	priv->load_timeout_id = 0;
+
+	if (priv->job)
+		pps_job_scheduler_push_job (PPS_JOB (priv->job), PPS_JOB_PRIORITY_NONE);
+
+	return G_SOURCE_REMOVE;
+}
+
 static void
 pps_attachment_context_setup_document (PpsAttachmentContext *context,
                                        PpsDocument *document)
@@ -103,13 +120,13 @@ pps_attachment_context_setup_document (PpsAttachmentContext *context,
 
 	g_list_store_remove_all (priv->attachment_model);
 
+	pps_attachment_context_clear_job (context);
+
 	if (!PPS_IS_DOCUMENT_ATTACHMENTS (document))
 		return;
 
 	if (!pps_document_attachments_has_attachments (PPS_DOCUMENT_ATTACHMENTS (document)))
 		return;
-
-	pps_attachment_context_clear_job (context);
 
 	priv->job = PPS_JOB_ATTACHMENTS (pps_job_attachments_new (document));
 	g_signal_connect (priv->job, "finished",
@@ -119,7 +136,11 @@ pps_attachment_context_setup_document (PpsAttachmentContext *context,
 	                          G_CALLBACK (pps_attachment_context_clear_job),
 	                          context);
 
-	pps_job_scheduler_push_job (PPS_JOB (priv->job), PPS_JOB_PRIORITY_NONE);
+	priv->load_timeout_id = g_timeout_add_full (G_PRIORITY_LOW,
+	                                            50,
+	                                            push_attachments_job_cb,
+	                                            context,
+	                                            NULL);
 }
 
 static void

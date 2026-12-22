@@ -202,10 +202,13 @@ mod imp {
         pub(super) signature_bounding_box: RefCell<Option<papers_document::Rectangle>>,
         pub(super) signature_manager:
             std::cell::OnceCell<crate::signature_manager::PpsSignatureManager>,
+        pub(super) signature_previews_initialized: Cell<bool>,
 
         // Job
         pub(super) save_job: RefCell<Option<papers_view::JobSave>>,
         pub(super) save_job_handler: RefCell<Option<glib::SignalHandlerId>>,
+        pub(super) signatures_job: RefCell<Option<papers_view::JobSignatures>>,
+        pub(super) signatures_timeout_id: RefCell<Option<glib::SourceId>>,
     }
 
     #[glib::object_subclass]
@@ -271,13 +274,6 @@ mod imp {
 
             self.sidebar_was_open_before_find.set(true);
 
-            let page_cache_mb = self.settings.uint(GS_PAGE_CACHE_SIZE) as usize;
-            self.view.set_page_cache_size(page_cache_mb * 1024 * 1024);
-
-            let allow_links_change_zoom = self.settings.boolean(GS_ALLOW_LINKS_CHANGE_ZOOM);
-            self.view
-                .set_allow_links_change_zoom(allow_links_change_zoom);
-
             self.view.set_model(&self.model);
             self.view
                 .set_annotations_context(&self.annots_context.get());
@@ -337,6 +333,11 @@ mod imp {
             self.highlight_color_popover.set_offset(0, -8);
             self.text_font_popover.set_offset(0, -8);
             self.text_color_popover.set_offset(0, -8);
+        }
+
+        fn dispose(&self) {
+            self.clear_signatures_job();
+            self.clear_save_job();
         }
     }
 

@@ -122,6 +122,11 @@ void pps_document_get_page_size (PpsDocument *document,
                                  gint page_index,
                                  double *width,
                                  double *height);
+PPS_PRIVATE
+gboolean _pps_document_get_cached_page_size (PpsDocument *document,
+                                             gint page_index,
+                                             double *width,
+                                             double *height);
 PPS_PUBLIC
 void pps_document_get_page_size_uncached (PpsDocument *document,
                                           PpsPage *page,

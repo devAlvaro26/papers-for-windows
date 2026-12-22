@@ -48,6 +48,9 @@ pps_element_widget_factory_setup (PpsElementWidgetFactory *factory,
                                   GPtrArray *page_widgets,
                                   PpsPageCache *page_cache);
 
+void pps_element_widget_factory_add_page_widget (PpsElementWidgetFactory *factory,
+                                                 PpsViewPage *page);
+
 /* These three methods are used by descendants of the class and should not be used outside. */
 void pps_element_widget_factory_query_reload (PpsElementWidgetFactory *factory);
 void pps_element_widget_factory_new_widget_for_page (PpsElementWidgetFactory *factory, guint page_index, GtkWidget *widget);

@@ -37,6 +37,17 @@ impl imp::PpsDocumentView {
         self.message_area.replace(area);
     }
 
+    pub(super) fn clear_signatures_job(&self) {
+        if let Some(id) = self.signatures_timeout_id.take() {
+            id.remove();
+        }
+        if let Some(job) = self.signatures_job.take()
+            && !job.is_finished()
+        {
+            job.cancel();
+        }
+    }
+
     pub(super) fn clear_save_job(&self) {
         if let Some(job) = self.save_job.take() {
             if !job.is_finished() {
@@ -227,32 +238,40 @@ impl imp::PpsDocumentView {
     // This function detects the schema dynamically, since not only
     // linux installations have the schemas available
     pub(crate) fn setup_lockdown(&self) {
-        const GS_LOCKDOWN_SCHEMA_NAME: &str = "org.gnome.desktop.lockdown";
-
-        if self.lockdown_settings.borrow().is_some() {
-            return;
+        #[cfg(target_os = "windows")]
+        {
+            // org.gnome.desktop.lockdown is not used on Windows
         }
 
-        let Some(schema) = gio::SettingsSchemaSource::default()
-            .and_then(|source| source.lookup(GS_LOCKDOWN_SCHEMA_NAME, true))
-        else {
-            return;
-        };
+        #[cfg(not(target_os = "windows"))]
+        {
+            const GS_LOCKDOWN_SCHEMA_NAME: &str = "org.gnome.desktop.lockdown";
 
-        let settings = gio::Settings::new_full(&schema, gio::SettingsBackend::NONE, None);
+            if self.lockdown_settings.borrow().is_some() {
+                return;
+            }
 
-        settings.connect_changed(
-            None,
-            glib::clone!(
-                #[weak(rename_to = obj)]
-                self,
-                move |_, _| {
-                    obj.doc_restrictions_changed();
-                }
-            ),
-        );
+            let Some(schema) = gio::SettingsSchemaSource::default()
+                .and_then(|source| source.lookup(GS_LOCKDOWN_SCHEMA_NAME, true))
+            else {
+                return;
+            };
 
-        self.lockdown_settings.replace(Some(settings));
+            let settings = gio::Settings::new_full(&schema, gio::SettingsBackend::NONE, None);
+
+            settings.connect_changed(
+                None,
+                glib::clone!(
+                    #[weak(rename_to = obj)]
+                    self,
+                    move |_, _| {
+                        obj.doc_restrictions_changed();
+                    }
+                ),
+            );
+
+            self.lockdown_settings.replace(Some(settings));
+        }
     }
 
     pub(super) fn set_document(&self, document: Option<&Document>) {
@@ -266,11 +285,16 @@ impl imp::PpsDocumentView {
 
         self.set_document_metadata();
 
+        self.clear_signatures_job();
+        self.signature_banner.set_revealed(false);
+
         let Some(document) = document else {
             return;
         };
 
-        if document.is::<DocumentSignatures>() {
+        if let Some(doc_sigs) = document.dynamic_cast_ref::<DocumentSignatures>()
+            && doc_sigs.has_signatures()
+        {
             let job = JobSignatures::new(document);
 
             job.connect_finished(glib::clone!(
@@ -291,10 +315,29 @@ impl imp::PpsDocumentView {
                         }
                         obj.signature_banner.set_revealed(true);
                     }
+
+                    obj.signatures_job.take();
                 }
             ));
 
-            job.scheduler_push_job(JobPriority::PriorityNone);
+            self.signatures_job.replace(Some(job));
+
+            // Defer signature verification briefly so initial visible page rendering
+            // starts first on the single worker thread.
+            let id = glib::timeout_add_local_once(
+                std::time::Duration::from_millis(50),
+                glib::clone!(
+                    #[weak(rename_to = obj)]
+                    self,
+                    move || {
+                        obj.signatures_timeout_id.take();
+                        if let Some(job) = obj.signatures_job.borrow().as_ref() {
+                            job.scheduler_push_job(JobPriority::PriorityNone);
+                        }
+                    }
+                ),
+            );
+            self.signatures_timeout_id.replace(Some(id));
         }
 
         if document.n_pages() <= 0 {

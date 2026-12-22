@@ -10,6 +10,7 @@
 #error "This is a private header."
 #endif
 
+#include <glib-object.h>
 #include <glib.h>
 
 G_BEGIN_DECLS
@@ -22,6 +23,7 @@ struct _PpsBackendInfo {
 
 	gchar *module_name;
 	gboolean resident;
+	GType backend_type;
 };
 
 void _pps_backend_info_free (PpsBackendInfo *info);

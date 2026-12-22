@@ -52,9 +52,13 @@ struct _PpsDocumentPrivate {
 	/* the last page that was requested through pps_document_get_page
 	is saved, it optimizes cases where the same page is repeatedly queried */
 	PpsPage *last_page;
+
+	GMutex info_mutex;
+	PpsDocumentInfo *info;
 };
 
 static guint64 _pps_document_get_size (const char *uri);
+static void pps_document_ensure_info_locked (PpsDocument *document);
 
 typedef struct _PpsDocumentPrivate PpsDocumentPrivate;
 
@@ -97,6 +101,8 @@ pps_document_finalize (GObject *object)
 	g_clear_pointer (&priv->page_labels, g_strfreev);
 
 	g_clear_object (&priv->last_page);
+	g_clear_pointer (&priv->info, pps_document_info_free);
+	g_mutex_clear (&priv->info_mutex);
 
 	if (priv->cached_pages) {
 		for (int j = 0; j < n_pages; j++) {
@@ -153,6 +159,7 @@ pps_document_init (PpsDocument *document)
 	priv->uniform = TRUE;
 
 	priv->n_pages = -1;
+	g_mutex_init (&priv->info_mutex);
 }
 
 static void
@@ -223,6 +230,7 @@ pps_document_setup_cache (PpsDocument *document)
 	PpsDocumentPrivate *priv = GET_PRIVATE (document);
 	gboolean custom_page_labels = FALSE;
 	gint n_pages = pps_document_get_n_pages (document);
+	PpsPage *first_page = NULL;
 	gint i;
 
 	/* ensure that no component relies on a loaded
@@ -230,7 +238,19 @@ pps_document_setup_cache (PpsDocument *document)
 	 */
 	priv->cache_loaded = FALSE;
 
-	priv->cached_pages = g_new0 (GWeakRef, n_pages);
+	g_clear_pointer (&priv->page_sizes, g_free);
+	g_clear_pointer (&priv->page_labels, g_strfreev);
+	g_clear_object (&priv->last_page);
+	if (priv->cached_pages) {
+		for (int j = 0; j < n_pages; j++) {
+			g_weak_ref_clear (&priv->cached_pages[j]);
+		}
+		g_clear_pointer (&priv->cached_pages, g_free);
+	}
+
+	priv->uniform = TRUE;
+	priv->max_label = 0;
+	priv->cached_pages = n_pages > 0 ? g_new0 (GWeakRef, n_pages) : NULL;
 
 	for (i = 0; i < n_pages; i++) {
 		PpsPage *page;
@@ -241,7 +261,7 @@ pps_document_setup_cache (PpsDocument *document)
 
 		g_weak_ref_init (&priv->cached_pages[i], NULL);
 
-		page = pps_document_get_page (document, i);
+		page = klass->get_page (document, i);
 
 		klass->get_page_size (document, page, &page_width, &page_height);
 
@@ -288,32 +308,53 @@ pps_document_setup_cache (PpsDocument *document)
 			page_label = klass->get_page_label (document, page);
 
 		if (page_label) {
-			if (!priv->page_labels)
-				priv->page_labels = g_new0 (gchar *, n_pages + 1);
-
 			if (!custom_page_labels) {
-				gchar *real_page_label;
+				char expected_label[32];
+				gint expected_len = g_snprintf (expected_label, sizeof (expected_label), "%d", i + 1);
 
-				real_page_label = g_strdup_printf ("%d", i + 1);
-				custom_page_labels = g_strcmp0 (real_page_label, page_label) != 0;
-				g_free (real_page_label);
+				if (strcmp (expected_label, page_label) != 0) {
+					custom_page_labels = TRUE;
+					priv->page_labels = g_new0 (gchar *, n_pages + 1);
+					for (gint j = 0; j < i; j++)
+						priv->page_labels[j] = g_strdup_printf ("%d", j + 1);
+					priv->page_labels[i] = page_label;
+					priv->max_label = MAX (priv->max_label,
+					                       (gint) g_utf8_strlen (page_label, 256));
+				} else {
+					priv->max_label = MAX (priv->max_label, expected_len);
+					g_free (page_label);
+				}
+			} else {
+				priv->page_labels[i] = page_label;
+				priv->max_label = MAX (priv->max_label,
+				                       (gint) g_utf8_strlen (page_label, 256));
 			}
-
-			priv->page_labels[i] = page_label;
-			priv->max_label = MAX (priv->max_label,
-			                       g_utf8_strlen (page_label, 256));
 		}
 
-		g_object_unref (page);
+		if (i == 0) {
+			first_page = page;
+		} else {
+			g_object_unref (page);
+		}
 	}
 
-	if (!custom_page_labels)
-		g_clear_pointer (&priv->page_labels, g_strfreev);
+	if (first_page != NULL) {
+		g_weak_ref_set (&priv->cached_pages[0], first_page);
+		g_set_object (&priv->last_page, first_page);
+		g_object_unref (first_page);
+	}
 
 	/* Cache some info about the document to avoid
 	 * going to the backends since it requires locks
 	 */
 	priv->cache_loaded = TRUE;
+
+	/* Pre-populate document info on the loader worker thread so
+	 * subsequent main-thread calls to get_info()/get_title() are O(1) */
+	g_mutex_lock (&priv->info_mutex);
+	g_clear_pointer (&priv->info, pps_document_info_free);
+	pps_document_ensure_info_locked (document);
+	g_mutex_unlock (&priv->info_mutex);
 }
 
 /**
@@ -567,6 +608,28 @@ pps_document_get_page_size (PpsDocument *document,
 		*height = priv->uniform ? priv->uniform_height : priv->page_sizes[page_index].height;
 }
 
+gboolean
+_pps_document_get_cached_page_size (PpsDocument *document,
+                                    gint page_index,
+                                    double *width,
+                                    double *height)
+{
+	PpsDocumentPrivate *priv;
+
+	g_return_val_if_fail (PPS_IS_DOCUMENT (document), FALSE);
+	priv = GET_PRIVATE (document);
+
+	if (!priv->cache_loaded || page_index < 0 || page_index >= priv->n_pages)
+		return FALSE;
+
+	if (width)
+		*width = priv->uniform ? priv->uniform_width : priv->page_sizes[page_index].width;
+	if (height)
+		*height = priv->uniform ? priv->uniform_height : priv->page_sizes[page_index].height;
+
+	return TRUE;
+}
+
 /**
  * pps_document_get_page_size_uncached:
  * @document: a #PpsDocument
@@ -609,6 +672,59 @@ pps_document_get_page_label (PpsDocument *document,
 	return (priv->page_labels && priv->page_labels[page_index]) ? g_strdup (priv->page_labels[page_index]) : g_strdup_printf ("%d", page_index + 1);
 }
 
+static void
+pps_document_ensure_info_locked (PpsDocument *document)
+{
+	PpsDocumentPrivate *priv = GET_PRIVATE (document);
+	PpsDocumentClass *klass;
+	PpsDocumentInfo *info;
+
+	if (priv->info != NULL)
+		return;
+
+	klass = PPS_DOCUMENT_GET_CLASS (document);
+	info = klass->get_info (document);
+
+	if (info != NULL &&
+	    (info->fields_mask & PPS_DOCUMENT_INFO_PAPER_SIZE) &&
+	    info->page_sizes == NULL &&
+	    info->n_pages > 0) {
+		info->page_sizes = g_malloc (sizeof (PpsDocumentPageSize) * info->n_pages);
+
+		if (priv->cache_loaded && info->n_pages == priv->n_pages) {
+			if (priv->uniform) {
+				const double width_mm = priv->uniform_width / 72.0 * 25.4;
+				const double height_mm = priv->uniform_height / 72.0 * 25.4;
+
+				for (gint i = 0; i < info->n_pages; i++) {
+					info->page_sizes[i].width = width_mm;
+					info->page_sizes[i].height = height_mm;
+				}
+			} else {
+				for (gint i = 0; i < info->n_pages; i++) {
+					info->page_sizes[i].width = priv->page_sizes[i].width / 72.0 * 25.4;
+					info->page_sizes[i].height = priv->page_sizes[i].height / 72.0 * 25.4;
+				}
+			}
+		} else {
+			for (gint i = 0; i < info->n_pages; i++) {
+				PpsPage *page = klass->get_page (document, i);
+				double width = 0.0, height = 0.0;
+
+				if (page) {
+					klass->get_page_size (document, page, &width, &height);
+					g_object_unref (page);
+				}
+
+				info->page_sizes[i].width = width / 72.0 * 25.4;
+				info->page_sizes[i].height = height / 72.0 * 25.4;
+			}
+		}
+	}
+
+	priv->info = info;
+}
+
 /**
  * pps_document_get_info:
  * @document: a #PpsDocument
@@ -620,10 +736,18 @@ pps_document_get_page_label (PpsDocument *document,
 PpsDocumentInfo *
 pps_document_get_info (PpsDocument *document)
 {
-	g_return_val_if_fail (PPS_IS_DOCUMENT (document), NULL);
-	PpsDocumentClass *klass = PPS_DOCUMENT_GET_CLASS (document);
+	PpsDocumentPrivate *priv;
+	PpsDocumentInfo *info;
 
-	return klass->get_info (document);
+	g_return_val_if_fail (PPS_IS_DOCUMENT (document), NULL);
+	priv = GET_PRIVATE (document);
+
+	g_mutex_lock (&priv->info_mutex);
+	pps_document_ensure_info_locked (document);
+	info = priv->info ? pps_document_info_copy (priv->info) : NULL;
+	g_mutex_unlock (&priv->info_mutex);
+
+	return info;
 }
 
 gboolean
@@ -721,10 +845,19 @@ pps_document_get_uri (PpsDocument *document)
 const gchar *
 pps_document_get_title (PpsDocument *document)
 {
-	g_return_val_if_fail (PPS_IS_DOCUMENT (document), NULL);
-	g_autoptr (PpsDocumentInfo) info = pps_document_get_info (document);
+	PpsDocumentPrivate *priv;
+	gchar *title = NULL;
 
-	return (info->fields_mask & PPS_DOCUMENT_INFO_TITLE) ? g_strdup (info->title) : NULL;
+	g_return_val_if_fail (PPS_IS_DOCUMENT (document), NULL);
+	priv = GET_PRIVATE (document);
+
+	g_mutex_lock (&priv->info_mutex);
+	pps_document_ensure_info_locked (document);
+	if (priv->info && (priv->info->fields_mask & PPS_DOCUMENT_INFO_TITLE))
+		title = g_strdup (priv->info->title);
+	g_mutex_unlock (&priv->info_mutex);
+
+	return title;
 }
 
 gboolean

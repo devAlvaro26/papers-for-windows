@@ -14,7 +14,6 @@ typedef struct
 	GHashTable *form_widgets;
 	PpsPageCache *page_cache;
 	PpsPixbufCache *pixbuf_cache;
-	GtkCssProvider *provider;
 } PpsFormWidgetFactoryPrivate;
 
 G_DEFINE_TYPE_WITH_PRIVATE (PpsFormWidgetFactory, pps_form_widget_factory, PPS_TYPE_ELEMENT_WIDGET_FACTORY)
@@ -22,12 +21,19 @@ G_DEFINE_TYPE_WITH_PRIVATE (PpsFormWidgetFactory, pps_form_widget_factory, PPS_T
 #define GET_PRIVATE(o) pps_form_widget_factory_get_instance_private (o)
 
 static void
-pps_form_widget_factory_init (PpsFormWidgetFactory *factory)
+ensure_form_css_provider (void)
 {
-	PpsFormWidgetFactoryPrivate *priv = GET_PRIVATE (factory);
-	priv->form_widgets = g_hash_table_new (NULL, NULL);
-	priv->provider = gtk_css_provider_new ();
-	gtk_css_provider_load_from_string (priv->provider,
+	static GtkCssProvider *shared_provider = NULL;
+
+	if (G_LIKELY (shared_provider != NULL))
+		return;
+
+	GdkDisplay *display = gdk_display_get_default ();
+	if (!display)
+		return;
+
+	shared_provider = gtk_css_provider_new ();
+	gtk_css_provider_load_from_string (shared_provider,
 	                                   ".overlay-form {"
 	                                   "  opacity: 0;"
 	                                   "}"
@@ -40,9 +46,16 @@ pps_form_widget_factory_init (PpsFormWidgetFactory *factory)
 	                                   ".overlay-form checkbutton {"
 	                                   "  background: none;"
 	                                   "}");
-	gtk_style_context_add_provider_for_display (gdk_display_get_default (),
-	                                            GTK_STYLE_PROVIDER (priv->provider),
+	gtk_style_context_add_provider_for_display (display,
+	                                            GTK_STYLE_PROVIDER (shared_provider),
 	                                            GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+}
+
+static void
+pps_form_widget_factory_init (PpsFormWidgetFactory *factory)
+{
+	PpsFormWidgetFactoryPrivate *priv = GET_PRIVATE (factory);
+	priv->form_widgets = g_hash_table_new (NULL, NULL);
 }
 
 static void
@@ -53,7 +66,7 @@ pps_form_widget_factory_dispose (GObject *object)
 
 	g_clear_object (&priv->model);
 	g_clear_object (&priv->page_cache);
-	g_clear_object (&priv->provider);
+	g_clear_object (&priv->pixbuf_cache);
 
 	g_hash_table_destroy (priv->form_widgets);
 
@@ -73,6 +86,7 @@ pps_form_widget_factory_widgets_for_page (PpsElementWidgetFactory *factory, guin
 		PpsFormField *field = PPS_FORM_FIELD (mapping->data);
 		GtkWidget *form = g_hash_table_lookup (priv->form_widgets, field);
 		if (!form) {
+			ensure_form_css_provider ();
 			form = pps_overlay_form_new (field,
 			                             priv->model,
 			                             priv->page_cache,

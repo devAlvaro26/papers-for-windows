@@ -337,6 +337,8 @@ mod imp {
         path_data: RefCell<PathData>,
         sig_handlers: RefCell<HashMap<gtk::TreeListRow, SignalHandlerId>>,
         timeout_id: RefCell<Option<glib::SourceId>>,
+        links_job: RefCell<Option<JobLinks>>,
+        links_timeout_id: RefCell<Option<glib::SourceId>>,
         update_page_to: Cell<i32>,
         selected_row: RefCell<Option<gtk::TreeListRow>>,
         pub(super) block_activate: Cell<bool>,
@@ -470,6 +472,13 @@ mod imp {
                 ]
             })
         }
+
+        fn dispose(&self) {
+            if let Some(source) = self.timeout_id.take() {
+                source.remove();
+            }
+            self.clear_links_job();
+        }
     }
 
     impl WidgetImpl for PpsSidebarLinks {}
@@ -497,7 +506,20 @@ mod imp {
             }
         }
 
+        fn clear_links_job(&self) {
+            if let Some(source) = self.links_timeout_id.take() {
+                source.remove();
+            }
+            if let Some(job) = self.links_job.take()
+                && !job.is_finished()
+            {
+                job.cancel();
+            }
+        }
+
         fn document_changed(&self) {
+            self.clear_links_job();
+
             if let Some(document) = self.document() {
                 if !self.support_document(&document) {
                     return;
@@ -538,10 +560,29 @@ mod imp {
                         if let Some(model) = obj.obj().document_model() {
                             obj.set_current_page(model.page());
                         }
+
+                        obj.links_job.take();
                     }
                 ));
 
-                job.scheduler_push_job(JobPriority::PriorityNone);
+                self.links_job.replace(Some(job));
+
+                // Defer outline loading briefly so initial visible page rendering
+                // runs first on the single worker thread.
+                let id = glib::timeout_add_local_once(
+                    Duration::from_millis(50),
+                    glib::clone!(
+                        #[weak(rename_to = obj)]
+                        self,
+                        move || {
+                            obj.links_timeout_id.take();
+                            if let Some(job) = obj.links_job.borrow().as_ref() {
+                                job.scheduler_push_job(JobPriority::PriorityNone);
+                            }
+                        }
+                    ),
+                );
+                self.links_timeout_id.replace(Some(id));
             }
         }
 

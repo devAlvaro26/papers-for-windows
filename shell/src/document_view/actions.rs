@@ -1274,6 +1274,12 @@ impl imp::PpsDocumentView {
 
         self.view_popup
             .add_child(&self.signature_menu_child.get(), "signature-previews");
+    }
+
+    pub(super) fn ensure_signature_previews_initialized(&self) {
+        if self.signature_menu.n_items() == 0 || self.signature_previews_initialized.replace(true) {
+            return;
+        }
 
         let signature_manager = self
             .signature_manager

@@ -366,9 +366,10 @@ pdf_document_get_page (PpsDocument *document,
 
 	poppler_page = poppler_document_get_page (self->document, index);
 	page = pps_page_new (index);
-	page->backend_page = (PpsBackendPage) g_object_ref (poppler_page);
-	page->backend_destroy_func = (PpsBackendPageDestroyFunc) g_object_unref;
-	g_object_unref (poppler_page);
+	if (poppler_page != NULL) {
+		page->backend_page = (PpsBackendPage) poppler_page;
+		page->backend_destroy_func = (PpsBackendPageDestroyFunc) g_object_unref;
+	}
 
 	g_rw_lock_reader_unlock (&self->rwlock);
 
@@ -394,14 +395,9 @@ static char *
 pdf_document_get_page_label (PpsDocument *document,
                              PpsPage *page)
 {
-	char *label = NULL;
-
 	g_return_val_if_fail (POPPLER_IS_PAGE (page->backend_page), NULL);
 
-	g_object_get (G_OBJECT (page->backend_page),
-	              "label", &label,
-	              NULL);
-	return label;
+	return poppler_page_get_label (POPPLER_PAGE (page->backend_page));
 }
 
 static cairo_surface_t *
@@ -591,6 +587,7 @@ pdf_document_get_thumbnail_surface (PpsDocument *document,
 static PpsDocumentInfo *
 pdf_document_get_info (PpsDocument *document)
 {
+	PdfDocument *self = PDF_DOCUMENT (document);
 	PpsDocumentInfo *info;
 	PopplerPageLayout layout;
 	PopplerPageMode mode;
@@ -606,7 +603,8 @@ pdf_document_get_info (PpsDocument *document)
 	info = pps_document_info_new ();
 
 	// Get all Poppler document data under the lock
-	g_object_get (PDF_DOCUMENT (document)->document,
+	g_rw_lock_reader_lock (&self->rwlock);
+	g_object_get (self->document,
 	              "title", &(info->title),
 	              "format", &(info->format),
 	              "author", &(info->author),
@@ -624,19 +622,13 @@ pdf_document_get_info (PpsDocument *document)
 	              "metadata", &metadata,
 	              NULL);
 
-	n_pages = poppler_document_get_n_pages (PDF_DOCUMENT (document)->document);
-	has_javascript = poppler_document_has_javascript (PDF_DOCUMENT (document)->document);
+	n_pages = poppler_document_get_n_pages (self->document);
+	has_javascript = poppler_document_has_javascript (self->document);
+	g_rw_lock_reader_unlock (&self->rwlock);
 
-	info->page_sizes = g_malloc (sizeof (PpsDocumentPageSize) * n_pages);
-	for (size_t i = 0; i < n_pages; i++) {
-		double height, width;
-		PopplerPage *poppler_page = poppler_document_get_page (PDF_DOCUMENT (document)->document, i);
-		poppler_page_get_size (poppler_page, &width, &height);
-		g_object_unref (poppler_page);
-		// convert to mm
-		(info->page_sizes[i]).width = width / 72.0f * 25.4f;
-		(info->page_sizes[i]).height = height / 72.0f * 25.4f;
-	}
+	/* Leave info->page_sizes NULL so pps_document_get_info() populates it
+	 * directly from the cached page dimensions without re-fetching every
+	 * PopplerPage object. */
 	info->n_pages = n_pages;
 
 	// Process all the data outside the lock
@@ -1066,6 +1058,7 @@ pdf_document_links_has_document_links (PpsDocumentLinks *document_links)
 
 	g_return_val_if_fail (PDF_IS_DOCUMENT (document_links), FALSE);
 
+	g_rw_lock_reader_lock (&self->rwlock);
 	iter = poppler_index_iter_new (self->document);
 	if (iter == NULL) {
 		has_links = FALSE;
@@ -1073,8 +1066,26 @@ pdf_document_links_has_document_links (PpsDocumentLinks *document_links)
 		poppler_index_iter_free (iter);
 		has_links = TRUE;
 	}
+	g_rw_lock_reader_unlock (&self->rwlock);
 
 	return has_links;
+}
+
+static gboolean
+pdf_document_get_page_height (PdfDocument *self,
+                              gint page_index,
+                              double *height)
+{
+	if (_pps_document_get_cached_page_size (PPS_DOCUMENT (self), page_index, NULL, height))
+		return TRUE;
+
+	PopplerPage *poppler_page = poppler_document_get_page (self->document, page_index);
+	if (!poppler_page)
+		return FALSE;
+
+	poppler_page_get_size (poppler_page, NULL, height);
+	g_object_unref (poppler_page);
+	return TRUE;
 }
 
 static PpsLinkDest *
@@ -1088,20 +1099,17 @@ pps_link_dest_from_dest (PdfDocument *self,
 
 	switch (dest->type) {
 	case POPPLER_DEST_XYZ: {
-		PopplerPage *poppler_page;
-		double height;
+		double height = 0.0;
 
-		poppler_page = poppler_document_get_page (self->document,
-		                                          MAX (0, dest->page_num - 1));
-		poppler_page_get_size (poppler_page, NULL, &height);
-		pps_dest = pps_link_dest_new_xyz (dest->page_num - 1,
-		                                  dest->left,
-		                                  height - MIN (height, dest->top),
-		                                  dest->zoom,
-		                                  dest->change_left,
-		                                  dest->change_top,
-		                                  dest->change_zoom);
-		g_object_unref (poppler_page);
+		if (pdf_document_get_page_height (self, MAX (0, dest->page_num - 1), &height)) {
+			pps_dest = pps_link_dest_new_xyz (dest->page_num - 1,
+			                                  dest->left,
+			                                  height - MIN (height, dest->top),
+			                                  dest->zoom,
+			                                  dest->change_left,
+			                                  dest->change_top,
+			                                  dest->change_zoom);
+		}
 	} break;
 	case POPPLER_DEST_FITB:
 	case POPPLER_DEST_FIT:
@@ -1109,16 +1117,13 @@ pps_link_dest_from_dest (PdfDocument *self,
 		break;
 	case POPPLER_DEST_FITBH:
 	case POPPLER_DEST_FITH: {
-		PopplerPage *poppler_page;
-		double height;
+		double height = 0.0;
 
-		poppler_page = poppler_document_get_page (self->document,
-		                                          MAX (0, dest->page_num - 1));
-		poppler_page_get_size (poppler_page, NULL, &height);
-		pps_dest = pps_link_dest_new_fith (dest->page_num - 1,
-		                                   height - MIN (height, dest->top),
-		                                   dest->change_top);
-		g_object_unref (poppler_page);
+		if (pdf_document_get_page_height (self, MAX (0, dest->page_num - 1), &height)) {
+			pps_dest = pps_link_dest_new_fith (dest->page_num - 1,
+			                                   height - MIN (height, dest->top),
+			                                   dest->change_top);
+		}
 	} break;
 	case POPPLER_DEST_FITBV:
 	case POPPLER_DEST_FITV:
@@ -1127,20 +1132,17 @@ pps_link_dest_from_dest (PdfDocument *self,
 		                                   dest->change_left);
 		break;
 	case POPPLER_DEST_FITR: {
-		PopplerPage *poppler_page;
-		double height;
+		double height = 0.0;
 
-		poppler_page = poppler_document_get_page (self->document,
-		                                          MAX (0, dest->page_num - 1));
-		poppler_page_get_size (poppler_page, NULL, &height);
-		/* for papers we ensure that bottom <= top and left <= right */
-		/* also papers has its origin in the top left, so we invert the y axis. */
-		pps_dest = pps_link_dest_new_fitr (dest->page_num - 1,
-		                                   MIN (dest->left, dest->right),
-		                                   height - MIN (height, MIN (dest->bottom, dest->top)),
-		                                   MAX (dest->left, dest->right),
-		                                   height - MIN (height, MAX (dest->bottom, dest->top)));
-		g_object_unref (poppler_page);
+		if (pdf_document_get_page_height (self, MAX (0, dest->page_num - 1), &height)) {
+			/* for papers we ensure that bottom <= top and left <= right */
+			/* also papers has its origin in the top left, so we invert the y axis. */
+			pps_dest = pps_link_dest_new_fitr (dest->page_num - 1,
+			                                   MIN (dest->left, dest->right),
+			                                   height - MIN (height, MIN (dest->bottom, dest->top)),
+			                                   MAX (dest->left, dest->right),
+			                                   height - MIN (height, MAX (dest->bottom, dest->top)));
+		}
 	} break;
 	case POPPLER_DEST_NAMED:
 		pps_dest = pps_link_dest_new_named (dest->named_dest);
@@ -4279,7 +4281,9 @@ pdf_document_attachments_has_attachments (PpsDocumentAttachments *document)
 	PdfDocument *self = PDF_DOCUMENT (document);
 	gboolean result;
 
+	g_rw_lock_reader_lock (&self->rwlock);
 	result = poppler_document_has_attachments (self->document);
+	g_rw_lock_reader_unlock (&self->rwlock);
 
 	return result;
 }
@@ -4297,14 +4301,19 @@ pdf_document_layers_has_layers (PpsDocumentLayers *document)
 {
 	PdfDocument *self = PDF_DOCUMENT (document);
 	PopplerLayersIter *iter;
+	gboolean has_layers;
 
+	g_rw_lock_reader_lock (&self->rwlock);
 	iter = poppler_layers_iter_new (self->document);
 	if (!iter) {
-		return FALSE;
+		has_layers = FALSE;
+	} else {
+		poppler_layers_iter_free (iter);
+		has_layers = TRUE;
 	}
-	poppler_layers_iter_free (iter);
+	g_rw_lock_reader_unlock (&self->rwlock);
 
-	return TRUE;
+	return has_layers;
 }
 
 static void
@@ -4695,9 +4704,7 @@ pdf_document_signatures_get_signatures (PpsDocumentSignatures *document)
 			signature_status = PPS_SIGNATURE_STATUS_GENERIC_ERROR;
 			break;
 		}
-		poppler_signature_info_free (info);
 
-		info = poppler_form_field_signature_validate_sync (field, POPPLER_SIGNATURE_VALIDATION_FLAG_VALIDATE_CERTIFICATE, NULL, NULL);
 		switch (poppler_signature_info_get_certificate_status (info)) {
 		case POPPLER_CERTIFICATE_TRUSTED:
 			certificate_status = PPS_CERTIFICATE_STATUS_TRUSTED;
@@ -4766,7 +4773,9 @@ pdf_document_signatures_has_signatures (PpsDocumentSignatures *document)
 	PdfDocument *pdf_document = PDF_DOCUMENT (document);
 	gboolean has_signatures;
 
+	g_rw_lock_reader_lock (&pdf_document->rwlock);
 	has_signatures = (poppler_document_get_n_signatures (pdf_document->document) > 0);
+	g_rw_lock_reader_unlock (&pdf_document->rwlock);
 
 	return has_signatures;
 }

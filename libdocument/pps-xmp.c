@@ -24,6 +24,20 @@
 #define NS_PDFX_ID "http://www.npes.org/pdfx/ns/id/"
 #define NS_PDFX "http://ns.adobe.com/pdfx/1.3/"
 
+static GMutex xmp_init_mutex;
+static gboolean xmp_initialized = FALSE;
+
+static gboolean
+pps_xmp_ensure_init (void)
+{
+	g_mutex_lock (&xmp_init_mutex);
+	if (!xmp_initialized)
+		xmp_initialized = xmp_init ();
+	g_mutex_unlock (&xmp_init_mutex);
+
+	return xmp_initialized;
+}
+
 static char *
 pps_xmp_get_name (XmpPtr xmp,
                   const char *ns,
@@ -257,6 +271,9 @@ pps_xmp_parse (const char *metadata,
 	GDateTime *datetime;
 	XmpPtr xmp;
 
+	if (!pps_xmp_ensure_init ())
+		return FALSE;
+
 	xmp = xmp_new (metadata, size);
 
 	if (xmp == NULL)
@@ -344,5 +361,18 @@ pps_xmp_parse (const char *metadata,
 	return TRUE;
 #else
 	return FALSE;
+#endif
+}
+
+void
+_pps_xmp_shutdown (void)
+{
+#ifdef HAVE_EXEMPI
+	g_mutex_lock (&xmp_init_mutex);
+	if (xmp_initialized) {
+		xmp_terminate ();
+		xmp_initialized = FALSE;
+	}
+	g_mutex_unlock (&xmp_init_mutex);
 #endif
 }

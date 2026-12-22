@@ -188,6 +188,17 @@ pps_element_widget_factory_widget_removed (PpsElementWidgetFactory *factory,
 }
 
 void
+pps_element_widget_factory_add_page_widget (PpsElementWidgetFactory *factory,
+                                            PpsViewPage *page)
+{
+	g_return_if_fail (PPS_IS_ELEMENT_WIDGET_FACTORY (factory));
+	g_return_if_fail (PPS_IS_VIEW_PAGE (page));
+
+	g_signal_handlers_disconnect_by_func (page, G_CALLBACK (on_page_changed), factory);
+	g_signal_connect (page, "notify::page", G_CALLBACK (on_page_changed), factory);
+}
+
+void
 pps_element_widget_factory_setup (PpsElementWidgetFactory *factory,
                                   PpsDocumentModel *model,
                                   PpsAnnotationsContext *annots_context,
@@ -199,9 +210,9 @@ pps_element_widget_factory_setup (PpsElementWidgetFactory *factory,
 
 	priv->page_widgets = page_widgets;
 
-	for (gint i = 0; i < page_widgets->len; i++) {
-		g_signal_connect (g_ptr_array_index (priv->page_widgets, i),
-		                  "notify::page", G_CALLBACK (on_page_changed), factory);
+	for (guint i = 0; i < page_widgets->len; i++) {
+		pps_element_widget_factory_add_page_widget (factory,
+		                                            g_ptr_array_index (priv->page_widgets, i));
 	}
 
 	if (priv->model != NULL)

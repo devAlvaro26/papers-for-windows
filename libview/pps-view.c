@@ -88,7 +88,9 @@ typedef struct
 #define ZOOM_IN_FACTOR 1.2
 #define ZOOM_OUT_FACTOR (1.0 / ZOOM_IN_FACTOR)
 
-#define PAGE_WIDGET_POOL_SIZE 25
+/* Start with a lightweight pool of page widgets; view_update_range_and_current_page()
+ * grows the pool dynamically when more pages are visible simultaneously. */
+#define PAGE_WIDGET_POOL_SIZE 4
 
 #define SCROLL_TIME 150
 #define SCROLL_PAGE_THRESHOLD 0.7
@@ -791,13 +793,15 @@ view_update_range_and_current_page (PpsView *view)
 	for (gint i = priv->end_page + 1; i <= end && end != -1; i++) {
 		hide_annotation_windows (view, i);
 	}
-	pps_page_cache_set_page_range (priv->page_cache,
-	                               priv->start_page,
-	                               priv->end_page);
+	/* Schedule visible page rendering (URGENT) BEFORE page metadata/text extraction (NONE)
+	 * so the single worker thread renders the first visible page immediately. */
 	pps_pixbuf_cache_set_page_range (priv->pixbuf_cache,
 	                                 priv->start_page,
 	                                 priv->end_page,
 	                                 priv->selection_info.selections);
+	pps_page_cache_set_page_range (priv->page_cache,
+	                               priv->start_page,
+	                               priv->end_page);
 
 	for (gint i = 0; i < (priv->end_page + 1 - priv->start_page) - (gint) priv->page_widgets->len; i++) {
 		PpsViewPage *page = pps_view_page_new ();
@@ -806,6 +810,10 @@ view_update_range_and_current_page (PpsView *view)
 		pps_view_page_setup (page, priv->model, priv->annots_context,
 		                     priv->search_context, priv->page_cache,
 		                     priv->pixbuf_cache);
+
+		for (int j = 0; j < WIDGET_FACTORY_COUNT; j++) {
+			pps_element_widget_factory_add_page_widget (priv->widget_factories[j], page);
+		}
 
 		g_ptr_array_add (priv->page_widgets, page);
 	}

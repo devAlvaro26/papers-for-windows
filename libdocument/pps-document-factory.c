@@ -126,6 +126,12 @@ pps_document_factory_new_document_for_mime_type (const gchar *mime_type,
 		return NULL;
 	}
 
+	if (info->backend_type != G_TYPE_INVALID) {
+		document = g_object_new (info->backend_type, NULL);
+		g_object_set_data (G_OBJECT (document), BACKEND_DATA_KEY, info);
+		return document;
+	}
+
 	if (pps_module_hash != NULL) {
 		module = g_hash_table_lookup (pps_module_hash, info->module_name);
 	}
@@ -135,7 +141,14 @@ pps_document_factory_new_document_for_mime_type (const gchar *mime_type,
 		path = g_strconcat (pps_backends_dir, G_DIR_SEPARATOR_S,
 		                    info->module_name, NULL);
 
-		module = g_module_open (path, 0);
+		module = g_module_open (path, G_MODULE_BIND_LAZY);
+		if (module == NULL) {
+			const char *err = g_module_error ();
+			g_set_error (error, PPS_DOCUMENT_ERROR, PPS_DOCUMENT_ERROR_INVALID,
+			             "Failed to load backend for '%s': %s",
+			             mime_type, err ? err : "unknown error");
+			return NULL;
+		}
 
 		if (!g_module_symbol (module, "pps_backend_query_type",
 		                      (void *) &query_type_function)) {
@@ -173,6 +186,7 @@ pps_document_factory_new_document_for_mime_type (const gchar *mime_type,
 	backend_type = query_type_function ();
 	g_assert (g_type_is_a (backend_type, PPS_TYPE_DOCUMENT));
 
+	info->backend_type = backend_type;
 	document = g_object_new (backend_type, NULL);
 
 	g_object_set_data (G_OBJECT (document), BACKEND_DATA_KEY, info);

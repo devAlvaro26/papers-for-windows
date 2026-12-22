@@ -28,6 +28,7 @@
 #include <glib.h>
 #include <glib/gi18n-lib.h>
 #include <glib/gstdio.h>
+#include <string.h>
 
 #include "pps-file-helpers.h"
 
@@ -368,6 +369,92 @@ pps_file_copy_metadata (const char *from,
 #endif
 }
 
+#ifdef G_OS_WIN32
+static gboolean
+uri_path_has_suffix_ci (const gchar *uri,
+                        gsize path_len,
+                        const gchar *suffix)
+{
+	gsize suffix_len = strlen (suffix);
+
+	if (path_len < suffix_len)
+		return FALSE;
+
+	return g_ascii_strncasecmp (uri + path_len - suffix_len, suffix, suffix_len) == 0;
+}
+
+static gchar *
+get_mime_type_from_uri_extension (const gchar *uri)
+{
+	static const struct {
+		const gchar *ext;
+		const gchar *mime;
+	} ext_map[] = {
+		{ ".pdf.gz", "application/x-gzpdf" },
+		{ ".pdf.bz2", "application/x-bzpdf" },
+		{ ".pdf.xz", "application/x-xzpdf" },
+		{ ".gzpdf", "application/x-gzpdf" },
+		{ ".bzpdf", "application/x-bzpdf" },
+		{ ".xzpdf", "application/x-xzpdf" },
+		{ ".pdf", "application/pdf" },
+		{ ".ai", "application/illustrator" },
+		{ ".djvu", "image/vnd.djvu" },
+		{ ".djv", "image/vnd.djvu" },
+		{ ".tiff", "image/tiff" },
+		{ ".tif", "image/tiff" },
+		{ ".cbz", "application/x-cbz" },
+		{ ".cbr", "application/x-cbr" },
+		{ ".cb7", "application/x-cb7" },
+		{ ".cbt", "application/x-cbt" },
+	};
+	const gchar *end;
+	gsize path_len;
+
+	if (!uri)
+		return NULL;
+
+	/* Strip query and fragment components before inspecting extension */
+	end = strpbrk (uri, "?#");
+	path_len = end ? (gsize) (end - uri) : strlen (uri);
+
+	if (path_len == 0 || uri[path_len - 1] == '/' || uri[path_len - 1] == '\\')
+		return NULL;
+
+	for (gsize i = 0; i < G_N_ELEMENTS (ext_map); i++) {
+		if (uri_path_has_suffix_ci (uri, path_len, ext_map[i].ext))
+			return g_strdup (ext_map[i].mime);
+	}
+
+	return NULL;
+}
+#endif
+
+static gchar *
+get_mime_type_from_magic (const guchar *buffer,
+                          gsize size)
+{
+	if (size >= 5) {
+		if (memcmp (buffer, "%PDF-", 5) == 0)
+			return g_strdup ("application/pdf");
+
+		/* PDF spec allows %PDF- header anywhere within the first 1024 bytes */
+		for (gsize i = 1; i + 5 <= size; i++) {
+			if (buffer[i] == '%' && memcmp (buffer + i, "%PDF-", 5) == 0)
+				return g_strdup ("application/pdf");
+		}
+	}
+
+	if (size >= 8 && memcmp (buffer, "AT&TFORM", 8) == 0)
+		return g_strdup ("image/vnd.djvu");
+
+	if (size >= 4 &&
+	    ((buffer[0] == 'I' && buffer[1] == 'I' && (buffer[2] == 42 || buffer[2] == 43) && buffer[3] == 0) ||
+	     (buffer[0] == 'M' && buffer[1] == 'M' && buffer[2] == 0 && (buffer[3] == 42 || buffer[3] == 43))))
+		return g_strdup ("image/tiff");
+
+	return NULL;
+}
+
 static gchar *
 get_mime_type_from_uri (const gchar *uri, GError **error)
 {
@@ -375,6 +462,13 @@ get_mime_type_from_uri (const gchar *uri, GError **error)
 	g_autoptr (GFileInfo) file_info = NULL;
 	const gchar *content_type;
 	gchar *mime_type = NULL;
+
+#ifdef G_OS_WIN32
+	/* Avoid Win32 filesystem stat + registry Content Type lookups for known document extensions */
+	mime_type = get_mime_type_from_uri_extension (uri);
+	if (mime_type != NULL)
+		return mime_type;
+#endif
 
 	file = g_file_new_for_uri (uri);
 	file_info = g_file_query_info (file,
@@ -420,6 +514,10 @@ get_mime_type_from_data (const gchar *uri, GError **error)
 	retval = g_input_stream_close (G_INPUT_STREAM (input_stream), NULL, error);
 	if (!retval)
 		return NULL;
+
+	mime_type = get_mime_type_from_magic (buffer, (gsize) size_read);
+	if (mime_type != NULL)
+		return mime_type;
 
 	content_type = g_content_type_guess (NULL, /* no filename */
 	                                     buffer, size_read,
@@ -509,6 +607,10 @@ pps_file_get_mime_type_from_fd (int fd,
 		             g_strerror (errsv));
 		return NULL;
 	}
+
+	mime_type = get_mime_type_from_magic (buffer, MIN ((gsize) r, 1024));
+	if (mime_type != NULL)
+		return mime_type;
 
 	content_type = g_content_type_guess (NULL, /* no filename */
 	                                     buffer, r,

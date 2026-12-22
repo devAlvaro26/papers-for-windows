@@ -35,4 +35,6 @@ void pps_job_scheduler_update_job (PpsJob *job,
 PPS_PUBLIC
 void pps_job_scheduler_wait (void);
 
+gboolean _pps_job_scheduler_has_higher_priority_job (PpsJobPriority priority);
+
 G_END_DECLS

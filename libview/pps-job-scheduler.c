@@ -27,8 +27,12 @@
 
 typedef struct _PpsSchedulerJob {
 	PpsJob *job;
-	PpsJobPriority priority;
+	gint priority;
+	gboolean queued;
 } PpsSchedulerJob;
+
+static GMutex pps_scheduler_mutex;
+static gint pps_queued_by_priority[PPS_JOB_N_PRIORITIES] = { 0 };
 
 static gpointer
 pps_jobs_hash_init (gpointer data)
@@ -59,7 +63,17 @@ pps_scheduler_job_destroy (PpsSchedulerJob *job)
 {
 	g_debug ("destroying job: %s", PPS_GET_TYPE_NAME (job->job));
 
-	g_hash_table_remove (pps_jobs_hash (), job);
+	g_mutex_lock (&pps_scheduler_mutex);
+	if (job->queued) {
+		gint priority = g_atomic_int_get (&job->priority);
+		if (priority >= 0 && priority < PPS_JOB_N_PRIORITIES)
+			pps_queued_by_priority[priority]--;
+		job->queued = FALSE;
+	}
+	if (g_hash_table_lookup (pps_jobs_hash (), job->job) == job)
+		g_hash_table_remove (pps_jobs_hash (), job->job);
+	g_mutex_unlock (&pps_scheduler_mutex);
+
 	pps_scheduler_job_free (job);
 }
 
@@ -67,6 +81,15 @@ static void
 pps_job_thread (PpsSchedulerJob *scheduler_job, gpointer data)
 {
 	PpsJob *job = scheduler_job->job;
+
+	g_mutex_lock (&pps_scheduler_mutex);
+	if (scheduler_job->queued) {
+		gint priority = g_atomic_int_get (&scheduler_job->priority);
+		if (priority >= 0 && priority < PPS_JOB_N_PRIORITIES)
+			pps_queued_by_priority[priority]--;
+		scheduler_job->queued = FALSE;
+	}
+	g_mutex_unlock (&pps_scheduler_mutex);
 
 	g_debug ("running thread for job: %s", PPS_GET_TYPE_NAME (job));
 
@@ -81,7 +104,7 @@ job_priority_compare (PpsSchedulerJob *a,
                       PpsSchedulerJob *b,
                       gpointer data)
 {
-	return (gint) a->priority - (gint) b->priority;
+	return g_atomic_int_get (&a->priority) - g_atomic_int_get (&b->priority);
 }
 
 static gpointer
@@ -116,11 +139,19 @@ pps_thread_pool (void)
 static void
 pps_job_queue_push (PpsSchedulerJob *job)
 {
-	g_debug ("pushing job: %s, priority: %d",
-	         PPS_GET_TYPE_NAME (job->job), job->priority);
+	GThreadPool *pool = pps_thread_pool ();
+	gint priority = g_atomic_int_get (&job->priority);
 
+	g_debug ("pushing job: %s, priority: %d",
+	         PPS_GET_TYPE_NAME (job->job), priority);
+
+	g_mutex_lock (&pps_scheduler_mutex);
+	job->queued = TRUE;
+	if (priority >= 0 && priority < PPS_JOB_N_PRIORITIES)
+		pps_queued_by_priority[priority]++;
 	g_hash_table_insert (pps_jobs_hash (), job->job, job);
-	g_thread_pool_push (pps_thread_pool (), job, NULL);
+	g_thread_pool_push (pool, job, NULL);
+	g_mutex_unlock (&pps_scheduler_mutex);
 }
 
 void
@@ -131,7 +162,7 @@ pps_job_scheduler_push_job (PpsJob *job,
 
 	s_job = g_new0 (PpsSchedulerJob, 1);
 	s_job->job = g_object_ref (job);
-	s_job->priority = priority;
+	g_atomic_int_set (&s_job->priority, (gint) priority);
 
 	pps_job_queue_push (s_job);
 }
@@ -140,12 +171,46 @@ void
 pps_job_scheduler_update_job (PpsJob *job,
                               PpsJobPriority priority)
 {
+	GThreadPool *pool = pps_thread_pool ();
+	PpsSchedulerJob *s_job;
+
 	g_debug ("update priority for job: %s, priority %d",
 	         PPS_GET_TYPE_NAME (job), priority);
 
-	if (priority == PPS_JOB_PRIORITY_URGENT)
-		g_thread_pool_move_to_front (pps_thread_pool (),
-		                             g_hash_table_lookup (pps_jobs_hash (), job));
+	g_mutex_lock (&pps_scheduler_mutex);
+	s_job = g_hash_table_lookup (pps_jobs_hash (), job);
+	if (s_job != NULL && s_job->queued) {
+		gint old_priority = g_atomic_int_get (&s_job->priority);
+		gint new_priority = (gint) priority;
+
+		if (old_priority != new_priority &&
+		    new_priority >= 0 && new_priority < PPS_JOB_N_PRIORITIES) {
+			if (old_priority >= 0 && old_priority < PPS_JOB_N_PRIORITIES)
+				pps_queued_by_priority[old_priority]--;
+			g_atomic_int_set (&s_job->priority, new_priority);
+			pps_queued_by_priority[new_priority]++;
+		}
+		if (priority == PPS_JOB_PRIORITY_URGENT)
+			g_thread_pool_move_to_front (pool, s_job);
+	}
+	g_mutex_unlock (&pps_scheduler_mutex);
+}
+
+gboolean
+_pps_job_scheduler_has_higher_priority_job (PpsJobPriority priority)
+{
+	gboolean has_higher = FALSE;
+
+	g_mutex_lock (&pps_scheduler_mutex);
+	for (gint p = 0; p < (gint) priority && p < PPS_JOB_N_PRIORITIES; p++) {
+		if (pps_queued_by_priority[p] > 0) {
+			has_higher = TRUE;
+			break;
+		}
+	}
+	g_mutex_unlock (&pps_scheduler_mutex);
+
+	return has_higher;
 }
 
 /**

@@ -41,6 +41,7 @@ mod imp {
         pub(super) blank_head: Cell<bool>,
         pub(super) block_page_changed: Cell<bool>,
         pub(super) block_activate: Cell<bool>,
+        pub(super) needs_reload: Cell<bool>,
         pub(super) lru: RefCell<Option<LruCache<u32, PpsThumbnailItem>>>,
     }
 
@@ -143,6 +144,11 @@ mod imp {
         fn map(&self) {
             self.parent_map();
 
+            if self.needs_reload.replace(false) {
+                self.do_reload();
+                return;
+            }
+
             if let Some(model) = self.obj().document_model() {
                 let page = model.page();
 
@@ -197,7 +203,7 @@ mod imp {
             item.set_child(Some(&box_));
         }
 
-        fn render_item(&self, model_index: i32) -> JobThumbnailTexture {
+        fn render_item(&self, item: &PpsThumbnailItem, model_index: i32) -> JobThumbnailTexture {
             let doc_page = self.page_of_document(model_index);
             let document = self.obj().document_model().unwrap().document().unwrap();
             let (width, height) = self.thumbnail_size_for_page(doc_page).unwrap();
@@ -230,9 +236,21 @@ mod imp {
                 }
             ));
 
-            debug!("push render job for page: {doc_page}");
+            debug!("schedule thumbnail render job for page: {doc_page}");
 
-            job.scheduler_push_job(JobPriority::PriorityHigh);
+            // Push in an idle callback after layout completes so PpsView's URGENT
+            // visible-page render jobs always enter the single worker thread first,
+            // and rapidly unbound items are never pushed.
+            let job_to_push = job.clone();
+            glib::idle_add_local_once(glib::clone!(
+                #[weak]
+                item,
+                move || {
+                    if item.job().as_ref() == Some(&job_to_push) {
+                        job_to_push.scheduler_push_job(JobPriority::PriorityHigh);
+                    }
+                }
+            ));
 
             job
         }
@@ -269,7 +287,7 @@ mod imp {
             if let Some(paintable) = item.paintable() {
                 item.set_paintable(Some(&paintable));
             } else if item.job().is_none() {
-                item.set_job(Some(self.render_item(model_index)));
+                item.set_job(Some(self.render_item(&item, model_index)));
 
                 let (width, height) = self
                     .thumbnail_size_for_page(self.page_of_document(model_index))
@@ -370,6 +388,22 @@ mod imp {
 
         #[template_callback]
         fn reload(&self) {
+            if !self.obj().is_mapped() {
+                self.needs_reload.set(true);
+                if self.list_store.n_items() > 0 {
+                    self.list_store.remove_all();
+                }
+                if let Some(lru) = self.lru.borrow_mut().as_mut() {
+                    lru.clear();
+                }
+                return;
+            }
+
+            self.needs_reload.set(false);
+            self.do_reload();
+        }
+
+        fn do_reload(&self) {
             debug!("reload list model");
 
             self.relayout();
@@ -422,6 +456,10 @@ mod imp {
         }
 
         fn relayout(&self) {
+            if !self.obj().is_mapped() && self.needs_reload.get() {
+                return;
+            }
+
             let need_blank_head = self.need_blank_head();
 
             if self.blank_head_mode() != need_blank_head {
@@ -429,7 +467,7 @@ mod imp {
 
                 if need_blank_head {
                     self.list_store.insert(0, &PpsThumbnailItem::default());
-                } else {
+                } else if self.list_store.n_items() > 0 {
                     self.list_store.remove(0);
                 }
             }
@@ -475,13 +513,15 @@ mod imp {
             if let Some(model) = self.obj().document_model()
                 && let Some(document) = model.document()
             {
-                let mut thumbnails = Vec::new();
+                let n_pages = document.n_pages();
+                let capacity = n_pages.max(0) as usize + usize::from(self.blank_head_mode());
+                let mut thumbnails = Vec::with_capacity(capacity);
 
                 if self.blank_head_mode() {
                     thumbnails.push(PpsThumbnailItem::default());
                 }
 
-                for i in 0..document.n_pages() {
+                for i in 0..n_pages {
                     let label = document.page_label(i);
                     let item = PpsThumbnailItem::default();
                     item.set_text(label);
